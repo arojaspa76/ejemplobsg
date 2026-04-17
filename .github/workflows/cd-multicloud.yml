@@ -1,0 +1,154 @@
+name: CD Multi-Cloud
+
+on:
+  workflow_dispatch:
+    inputs:
+      cloud:
+        description: "Target cloud provider"
+        required: true
+        type: choice
+        options:
+          - azure
+          - aws
+          - gcp
+      image_tag:
+        description: "Docker image tag (optional). Defaults to commit SHA."
+        required: false
+        type: string
+
+env:
+  APP_NAME: stock-options-tracker
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      resolved_tag: ${{ steps.vars.outputs.resolved_tag }}
+    steps:
+      - id: vars
+        run: |
+          if [ -n "${{ inputs.image_tag }}" ]; then
+            echo "resolved_tag=${{ inputs.image_tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "resolved_tag=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          fi
+
+  deploy-azure:
+    if: ${{ inputs.cloud == 'azure' }}
+    runs-on: ubuntu-latest
+    needs: prepare
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Azure login
+        uses: azure/login@v2
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Login to ACR
+        uses: azure/docker-login@v2
+        with:
+          login-server: ${{ secrets.AZURE_CONTAINER_REGISTRY }}
+          username: ${{ secrets.AZURE_CONTAINER_REGISTRY_USERNAME }}
+          password: ${{ secrets.AZURE_CONTAINER_REGISTRY_PASSWORD }}
+
+      - name: Build and push image
+        env:
+          TAG: ${{ needs.prepare.outputs.resolved_tag }}
+        run: |
+          IMAGE="${{ secrets.AZURE_CONTAINER_REGISTRY }}/${APP_NAME}:${TAG}"
+          docker build -f ops/Dockerfile -t "$IMAGE" .
+          docker push "$IMAGE"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+
+      - name: Deploy to Azure Web App for Containers
+        uses: azure/cli@v2
+        with:
+          inlineScript: |
+            az webapp config container set \
+              --name "${{ secrets.AZURE_WEBAPP_NAME }}" \
+              --resource-group "${{ secrets.AZURE_RESOURCE_GROUP }}" \
+              --container-image-name "$IMAGE" \
+              --container-registry-url "https://${{ secrets.AZURE_CONTAINER_REGISTRY }}" \
+              --container-registry-user "${{ secrets.AZURE_CONTAINER_REGISTRY_USERNAME }}" \
+              --container-registry-password "${{ secrets.AZURE_CONTAINER_REGISTRY_PASSWORD }}"
+            az webapp restart \
+              --name "${{ secrets.AZURE_WEBAPP_NAME }}" \
+              --resource-group "${{ secrets.AZURE_RESOURCE_GROUP }}"
+
+  deploy-aws:
+    if: ${{ inputs.cloud == 'aws' }}
+    runs-on: ubuntu-latest
+    needs: prepare
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Ensure ECR repository exists
+        run: |
+          aws ecr describe-repositories --repository-names "${{ secrets.AWS_ECR_REPOSITORY }}" >/dev/null 2>&1 || \
+          aws ecr create-repository --repository-name "${{ secrets.AWS_ECR_REPOSITORY }}"
+
+      - name: Build and push image
+        env:
+          TAG: ${{ needs.prepare.outputs.resolved_tag }}
+        run: |
+          IMAGE="${{ steps.ecr.outputs.registry }}/${{ secrets.AWS_ECR_REPOSITORY }}:${TAG}"
+          docker build -f ops/Dockerfile -t "$IMAGE" .
+          docker push "$IMAGE"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+
+      - name: Deploy to AWS App Runner
+        run: |
+          aws apprunner update-service \
+            --service-arn "${{ secrets.AWS_APP_RUNNER_SERVICE_ARN }}" \
+            --source-configuration "AuthenticationConfiguration={AccessRoleArn=${{ secrets.AWS_APP_RUNNER_ECR_ACCESS_ROLE_ARN }}},AutoDeploymentsEnabled=false,ImageRepository={ImageIdentifier=$IMAGE,ImageRepositoryType=ECR,ImageConfiguration={Port=8501}}"
+
+  deploy-gcp:
+    if: ${{ inputs.cloud == 'gcp' }}
+    runs-on: ubuntu-latest
+    needs: prepare
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ secrets.GCP_PROJECT_ID }}
+
+      - name: Configure Docker auth for Artifact Registry
+        run: gcloud auth configure-docker "${{ secrets.GCP_GAR_REGION }}-docker.pkg.dev" --quiet
+
+      - name: Build and push image
+        env:
+          TAG: ${{ needs.prepare.outputs.resolved_tag }}
+        run: |
+          IMAGE="${{ secrets.GCP_GAR_REGION }}-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/${{ secrets.GCP_GAR_REPOSITORY }}/${APP_NAME}:${TAG}"
+          docker build -f ops/Dockerfile -t "$IMAGE" .
+          docker push "$IMAGE"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+
+      - name: Deploy to Cloud Run
+        run: |
+          gcloud run deploy "${{ secrets.GCP_CLOUD_RUN_SERVICE }}" \
+            --image "$IMAGE" \
+            --region "${{ secrets.GCP_CLOUD_RUN_REGION }}" \
+            --platform managed \
+            --allow-unauthenticated \
+            --port 8501
+
